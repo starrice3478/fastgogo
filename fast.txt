@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>快遞路線助手</title>
+    
+    <!-- PWA / Mobile App Settings -->
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="theme-color" content="#2563eb">
+    <meta name="format-detection" content="telephone=no">
+    <link rel="apple-touch-icon" href="https://cdn.jsdelivr.net/npm/lucide-static@latest/icons/truck.svg">
+    <link rel="icon" type="image/svg+xml" href="https://cdn.jsdelivr.net/npm/lucide-static@latest/icons/truck.svg">
+
+    <!-- React & ReactDOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    
+    <!-- Babel for JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- HTML5-QRCode Library for scanning -->
+    <script src="https://unpkg.com/html5-qrcode" type="text/javascript"></script>
+    
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+
+    <style>
+        body {
+            background-color: #f3f4f6;
+            touch-action: manipulation;
+            /* Prevent pull-to-refresh on mobile to feel more like an app */
+            overscroll-behavior-y: contain; 
+            -webkit-user-select: none;
+            user-select: none;
+        }
+        /* Allow text selection in inputs */
+        input, textarea {
+            -webkit-user-select: text;
+            user-select: text;
+        }
+        /* Mobile optimization for scanner */
+        #reader {
+            width: 100%;
+        }
+        #reader video {
+            object-fit: cover;
+            border-radius: 0.5rem;
+        }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        // 圖標組件
+        const Icon = ({ name, size = 20, className = "" }) => {
+            const iconRef = useRef(null);
+            useEffect(() => {
+                if (window.lucide) {
+                    window.lucide.createIcons({
+                        root: iconRef.current ? iconRef.current.parentNode : document,
+                        nameAttrs: { 'data-lucide': name },
+                        attrs: {
+                            class: `lucide lucide-${name} ${className}`,
+                            width: size,
+                            height: size
+                        }
+                    });
+                }
+            }, [name, size, className]);
+
+            return <i ref={iconRef} data-lucide={name}></i>;
+        };
+
+        const App = () => {
+            // 狀態管理
+            const [view, setView] = useState('home'); // home, history
+            const [scanning, setScanning] = useState(false);
+            const [queue, setQueue] = useState([]); // 待送清單
+            const [addressBook, setAddressBook] = useState({}); // 地址記憶庫 (條碼 -> 地址)
+            const [manualInput, setManualInput] = useState({ code: '', address: '' });
+            const [newBarcode, setNewBarcode] = useState(null); // 掃描到新條碼時暫存用
+            const [showAddressModal, setShowAddressModal] = useState(false);
+            const [isAppMode, setIsAppMode] = useState(false);
+            
+            const scannerRef = useRef(null);
+
+            // 初始化與讀取 LocalStorage
+            useEffect(() => {
+                const savedBook = localStorage.getItem('deliveryAddressBook');
+                const savedQueue = localStorage.getItem('deliveryQueue');
+                
+                if (savedBook) setAddressBook(JSON.parse(savedBook));
+                if (savedQueue) setQueue(JSON.parse(savedQueue));
+                
+                // 檢測是否在全螢幕模式 (Standalone PWA)
+                const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone;
+                setIsAppMode(isStandalone);
+
+                // 初始化圖標
+                if (window.lucide) window.lucide.createIcons();
+            }, []);
+
+            // 儲存資料到 LocalStorage
+            useEffect(() => {
+                localStorage.setItem('deliveryAddressBook', JSON.stringify(addressBook));
+            }, [addressBook]);
+
+            useEffect(() => {
+                localStorage.setItem('deliveryQueue', JSON.stringify(queue));
+            }, [queue]);
+
+            // 啟動掃描器
+            useEffect(() => {
+                let html5QrcodeScanner;
+                if (scanning) {
+                    const config = { 
+                        fps: 10, 
+                        qrbox: { width: 250, height: 250 },
+                        aspectRatio: 1.0 
+                    };
+                    
+                    html5QrcodeScanner = new Html5Qrcode("reader");
+                    
+                    html5QrcodeScanner.start(
+                        { facingMode: "environment" }, 
+                        config, 
+                        onScanSuccess, 
+                        onScanFailure
+                    ).catch(err => {
+                        console.error("啟動相機失敗", err);
+                        // 判斷是否為 HTTPS 或 localhost
+                        if (location.protocol !== 'https:' && location.hostname !== 'localhost') {
+                            alert("相機權限受限：請將此網頁上傳至 HTTPS 空間 (如 Github Pages) 才能在手機使用掃描功能。目前僅能使用手動輸入。");
+                        } else {
+                            alert("無法啟動相機，請確認權限。");
+                        }
+                        setScanning(false);
+                    });
+                }
+
+                return () => {
+                    if (html5QrcodeScanner) {
+                        html5QrcodeScanner.stop().then(() => html5QrcodeScanner.clear());
+                    }
+                };
+            }, [scanning]);
+
+            // 掃描成功處理
+            const onScanSuccess = (decodedText, decodedResult) => {
+                // 暫停掃描以免重複讀取
+                setScanning(false);
+                handleBarcode(decodedText);
+            };
+
+            const onScanFailure = (error) => {
+                // 掃描失敗通常不需要處理，只是沒掃到而已
+            };
+
+            // 處理條碼邏輯
+            const handleBarcode = (code) => {
+                if (!code) return;
+
+                // 檢查是否已在清單中
+                const exists = queue.find(item => item.code === code);
+                if (exists) {
+                    alert(`條碼 ${code} 已經在清單中了！`);
+                    return;
+                }
+
+                // 檢查記憶庫
+                if (addressBook[code]) {
+                    // 已知條碼，直接加入
+                    addToQueue(code, addressBook[code]);
+                } else {
+                    // 未知條碼，開啟輸入框
+                    setNewBarcode(code);
+                    setManualInput({ ...manualInput, code: code, address: '' }); // 預填條碼
+                    setShowAddressModal(true);
+                }
+            };
+
+            const addToQueue = (code, address) => {
+                const newItem = {
+                    id: Date.now(),
+                    code,
+                    address
+                };
+                setQueue([...queue, newItem]);
+            };
+
+            const saveNewAddress = () => {
+                if (!manualInput.address.trim()) {
+                    alert("請輸入地址");
+                    return;
+                }
+                // 更新記憶庫
+                const newBook = { ...addressBook, [manualInput.code]: manualInput.address };
+                setAddressBook(newBook);
+                
+                // 加入清單
+                addToQueue(manualInput.code, manualInput.address);
+                
+                // 重置與關閉
+                setShowAddressModal(false);
+                setManualInput({ code: '', address: '' });
+                setNewBarcode(null);
+            };
+
+            // 列表操作
+            const removeFromQueue = (id) => {
+                setQueue(queue.filter(item => item.id !== id));
+            };
+
+            const moveItem = (index, direction) => {
+                const newQueue = [...queue];
+                if (direction === 'up' && index > 0) {
+                    [newQueue[index], newQueue[index - 1]] = [newQueue[index - 1], newQueue[index]];
+                } else if (direction === 'down' && index < newQueue.length - 1) {
+                    [newQueue[index], newQueue[index + 1]] = [newQueue[index + 1], newQueue[index]];
+                }
+                setQueue(newQueue);
+            };
+
+            const clearQueue = () => {
+                if (confirm("確定要清空目前的所有送貨單嗎？")) {
+                    setQueue([]);
+                }
+            };
+
+            // 開啟 Google Maps
+            const openGoogleMaps = () => {
+                if (queue.length === 0) {
+                    alert("清單是空的");
+                    return;
+                }
+
+                // 構建 Google Maps URL
+                // 格式: https://www.google.com/maps/dir/起點/地點1/地點2/...
+                // 這裡我們用 'Current Location' 作為起點，或者直接列出所有點讓 Google 規劃
+                
+                // 對地址進行 URL 編碼
+                const destinations = queue.map(item => encodeURIComponent(item.address)).join('/');
+                
+                // 若要包含當前位置，可以加 "Current+Location" 在最前面，或者不加
+                // Google Maps 會嘗試優化路徑，但多點導航通常依賴使用者輸入的順序
+                const url = `https://www.google.com/maps/dir/Current+Location/${destinations}`;
+                
+                window.open(url, '_blank');
+            };
+
+            // 清除歷史記錄 (僅開發/除錯用，或者讓用戶清理舊資料)
+            const clearHistory = () => {
+                if(confirm("這將刪除所有記憶的 [條碼-地址] 對應資料，確定嗎？")) {
+                    setAddressBook({});
+                    localStorage.removeItem('deliveryAddressBook');
+                }
+            };
+
+            return (
+                <div className="max-w-md mx-auto min-h-screen bg-gray-100 flex flex-col">
+                    
+                    {/* Header */}
+                    <header className={`bg-blue-600 text-white p-4 shadow-md sticky top-0 z-10 flex justify-between items-center ${isAppMode ? 'pt-8' : ''}`}>
+                        <div className="flex items-center gap-2">
+                            <Icon name="truck" className="text-white" />
+                            <h1 className="text-lg font-bold">快遞路線助手</h1>
+                        </div>
+                        <div className="text-xs bg-blue-700 px-2 py-1 rounded">
+                            {queue.length} 件待送
+                        </div>
+                    </header>
+
+                    {/* Main Content */}
+                    <main className="flex-grow p-4 space-y-4">
+                        
+                        {/* 提醒用戶安裝為 APP */}
+                        {!isAppMode && (
+                            <div className="bg-yellow-50 border border-yellow-200 rounded-lg p-3 text-sm text-yellow-800 flex gap-2 items-start">
+                                <Icon name="smartphone" className="shrink-0 mt-0.5" size={16} />
+                                <div>
+                                    <strong>小撇步：</strong> 在瀏覽器選單點選「加到主畫面」，即可像 APP 一樣全螢幕使用。
+                                </div>
+                            </div>
+                        )}
+
+                        {/* 掃描區塊 */}
+                        <div className="bg-white rounded-xl shadow p-4">
+                            {!scanning ? (
+                                <div className="flex gap-2">
+                                    <button 
+                                        onClick={() => setScanning(true)}
+                                        className="flex-1 bg-blue-600 hover:bg-blue-700 text-white py-3 rounded-lg flex items-center justify-center gap-2 font-medium transition"
+                                    >
+                                        <Icon name="scan-barcode" />
+                                        掃描條碼
+                                    </button>
+                                    <button 
+                                        onClick={() => {
+                                            setNewBarcode('');
+                                            setManualInput({ code: '', address: '' });
+                                            setShowAddressModal(true);
+                                        }}
+                                        className="bg-gray-200 text-gray-700 px-4 rounded-lg hover:bg-gray-300"
+                                    >
+                                        <Icon name="keyboard" />
+                                    </button>
+                                </div>
+                            ) : (
+                                <div>
+                                    <div id="reader" className="w-full bg-black rounded-lg overflow-hidden"></div>
+                                    <button 
+                                        onClick={() => setScanning(false)}
+                                        className="w-full mt-2 bg-red-100 text-red-600 py-2 rounded-lg font-medium"
+                                    >
+                                        取消掃描
+                                    </button>
+                                </div>
+                            )}
+                        </div>
+
+                        {/* 操作區塊 */}
+                        {queue.length > 0 && (
+                            <div className="flex gap-2">
+                                <button 
+                                    onClick={openGoogleMaps}
+                                    className="flex-1 bg-green-600 text-white py-3 rounded-lg font-bold shadow-lg flex items-center justify-center gap-2 hover:bg-green-700 transition"
+                                >
+                                    <Icon name="map" />
+                                    Google Map 路線排序
+                                </button>
+                                <button 
+                                    onClick={clearQueue}
+                                    className="px-3 bg-red-100 text-red-500 rounded-lg hover:bg-red-200"
+                                >
+                                    <Icon name="trash-2" size={18} />
+                                </button>
+                            </div>
+                        )}
+
+                        {/* 清單區塊 */}
+                        <div className="space-y-2">
+                            <h2 className="text-gray-500 text-sm font-medium flex justify-between">
+                                <span>配送清單 ({queue.length})</span>
+                                <span className="text-xs">按箭頭調整順序</span>
+                            </h2>
+                            
+                            {queue.length === 0 ? (
+                                <div className="text-center py-10 text-gray-400 bg-white rounded-xl border border-dashed border-gray-300">
+                                    <Icon name="package-open" size={48} className="mx-auto mb-2 opacity-30" />
+                                    <p>目前沒有包裹</p>
+                                    <p className="text-sm">請掃描條碼開始建立路線</p>
+                                </div>
+                            ) : (
+                                <ul className="space-y-2 pb-20">
+                                    {queue.map((item, index) => (
+                                        <li key={item.id} className="bg-white p-3 rounded-lg shadow-sm border border-gray-100 flex items-center gap-3 animate-fade-in">
+                                            <div className="bg-gray-100 text-gray-500 w-8 h-8 rounded-full flex items-center justify-center font-bold text-sm shrink-0">
+                                                {index + 1}
+                                            </div>
+                                            
+                                            <div className="flex-grow min-w-0">
+                                                <div className="font-bold text-gray-800 truncate">{item.address}</div>
+                                                <div className="text-xs text-gray-400 font-mono">#{item.code}</div>
+                                            </div>
+
+                                            <div className="flex flex-col gap-1">
+                                                <button 
+                                                    onClick={() => moveItem(index, 'up')}
+                                                    disabled={index === 0}
+                                                    className={`p-1 rounded ${index === 0 ? 'text-gray-200' : 'text-blue-500 hover:bg-blue-50'}`}
+                                                >
+                                                    <Icon name="chevron-up" size={16} />
+                                                </button>
+                                                <button 
+                                                    onClick={() => moveItem(index, 'down')}
+                                                    disabled={index === queue.length - 1}
+                                                    className={`p-1 rounded ${index === queue.length - 1 ? 'text-gray-200' : 'text-blue-500 hover:bg-blue-50'}`}
+                                                >
+                                                    <Icon name="chevron-down" size={16} />
+                                                </button>
+                                            </div>
+
+                                            <button 
+                                                onClick={() => removeFromQueue(item.id)}
+                                                className="text-gray-300 hover:text-red-500 p-2"
+                                            >
+                                                <Icon name="x" size={18} />
+                                            </button>
+                                        </li>
+                                    ))}
+                                </ul>
+                            )}
+                        </div>
+
+                        {/* 資料庫管理 (簡單開關) */}
+                         <div className="text-center pt-4 border-t border-gray-200">
+                             <button 
+                                onClick={() => setView(view === 'home' ? 'history' : 'home')}
+                                className="text-xs text-gray-400 hover:text-blue-500 underline"
+                             >
+                                 {view === 'home' ? '查看已記憶的地址庫' : '返回主畫面'}
+                             </button>
+                         </div>
+
+                         {view === 'history' && (
+                             <div className="bg-white rounded-lg p-4 shadow mt-2">
+                                 <h3 className="font-bold mb-2 text-gray-700">記憶庫 ({Object.keys(addressBook).length})</h3>
+                                 <div className="max-h-40 overflow-y-auto text-sm space-y-1">
+                                     {Object.entries(addressBook).map(([code, addr]) => (
+                                         <div key={code} className="flex justify-between border-b border-gray-100 py-1">
+                                             <span className="truncate w-1/3 text-gray-400">{code}</span>
+                                             <span className="truncate w-2/3 text-right">{addr}</span>
+                                         </div>
+                                     ))}
+                                 </div>
+                                 <button onClick={clearHistory} className="mt-2 text-xs text-red-400 border border-red-200 px-2 py-1 rounded">
+                                     清除所有記憶
+                                 </button>
+                             </div>
+                         )}
+
+                    </main>
+
+                    {/* Modal for New Address / Manual Input */}
+                    {showAddressModal && (
+                        <div className="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
+                            <div className="bg-white rounded-xl shadow-xl w-full max-w-sm overflow-hidden">
+                                <div className="bg-blue-600 p-4 text-white flex justify-between items-center">
+                                    <h3 className="font-bold">
+                                        {newBarcode ? '新增地址記錄' : '手動輸入'}
+                                    </h3>
+                                    <button onClick={() => setShowAddressModal(false)}>
+                                        <Icon name="x" className="text-white" />
+                                    </button>
+                                </div>
+                                <div className="p-4 space-y-4">
+                                    <div>
+                                        <label className="block text-sm text-gray-500 mb-1">條碼號碼</label>
+                                        <input 
+                                            type="text" 
+                                            value={manualInput.code}
+                                            onChange={(e) => setManualInput({...manualInput, code: e.target.value})}
+                                            className="w-full border border-gray-300 rounded-lg p-3 focus:outline-none focus:ring-2 focus:ring-blue-500 font-mono"
+                                            placeholder="掃描或輸入條碼"
+                                            readOnly={!!newBarcode} 
+                                        />
+                                    </div>
+                                    <div>
+                                        <label className="block text-sm text-gray-500 mb-1">配送地址</label>
+                                        <textarea 
+                                            value={manualInput.address}
+                                            onChange={(e) => setManualInput({...manualInput, address: e.target.value})}
+                                            className="w-full border border-gray-300 rounded-lg p-3 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                                            placeholder="輸入完整地址 (例如: 台北市信義區...)"
+                                            rows="3"
+                                        />
+                                        <p className="text-xs text-gray-400 mt-1">* 系統會記住此條碼對應的地址，下次掃描會自動帶出。</p>
+                                    </div>
+                                    <button 
+                                        onClick={saveNewAddress}
+                                        className="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 rounded-lg"
+                                    >
+                                        確認加入
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
